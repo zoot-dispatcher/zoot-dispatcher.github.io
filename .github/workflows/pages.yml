@@ -3,45 +3,61 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      skip_if_current:
+        description: Use the scheduled check and skip an up-to-date site
+        type: boolean
+        default: false
   schedule:
-    - cron: '17 * * * *'
+    # Offset from the top of the hour. GitHub may delay scheduled runs.
+    - cron: '2-57/5 * * * *'
 concurrency:
   group: github-pages
   cancel-in-progress: false
 permissions:
   contents: read
+env:
+  SITE: https://zoot-dispatcher.github.io
 jobs:
   build:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: app
     outputs:
       publish: ${{ steps.source.outputs.publish }}
+      revision: ${{ steps.source.outputs.revision }}
+      package_id: ${{ steps.bundle.outputs.package_id }}
+      digest: ${{ steps.bundle.outputs.digest }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          repository: AK-RANDOM/zoot-dispatcher-arknights
-          ref: main
-          path: app
-          persist-credentials: false
-      - name: Check published source revision
+      - name: Compare app main with the published website
         id: source
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          CHECK_CURRENT: ${{ github.event_name == 'schedule' || inputs.skip_if_current == true }}
         run: |
-          revision="$(git rev-parse HEAD)"
-          published=""
-          if [ "$EVENT_NAME" = "schedule" ]; then
-            published="$(curl -fsS --max-time 15 "https://zoot-dispatcher.github.io/source-revision.txt?revision=$revision" || true)"
+          set -euo pipefail
+          revision=$(git ls-remote --exit-code https://github.com/AK-RANDOM/zoot-dispatcher-arknights.git refs/heads/main | cut -f1)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          if [[ "$CHECK_CURRENT" == true ]]; then
+            # Check the small live markers before downloading the app checkout.
+            query="run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            published=$(curl -fsS --retry 2 --max-time 15 "$SITE/source-revision.txt?$query" || true)
+            if [[ "$published" == "$revision" ]] &&
+              curl -fsS --retry 2 --max-time 15 "$SITE/operator-data/data-package-build.json?$query" |
+              jq -e --arg rev "$revision" '.applicationCommit == $rev and .channel == "production" and (.packageId | test("^sha256:[a-f0-9]{64}$"))' >/dev/null; then
+              echo "Website already serves $revision"
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
-          if [ "$revision" = "$published" ]; then
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        if: steps.source.outputs.publish == 'true'
+        with:
+          repository: AK-RANDOM/zoot-dispatcher-arknights
+          ref: ${{ steps.source.outputs.revision }}
+          path: app
+          persist-credentials: false
       - uses: actions/setup-node@v7
         if: steps.source.outputs.publish == 'true'
         with:
@@ -49,16 +65,26 @@ jobs:
           cache: npm
           cache-dependency-path: app/package-lock.json
       - name: Build static site
+        id: bundle
         if: steps.source.outputs.publish == 'true'
+        working-directory: app
         env:
           VITE_WEB_ACCOUNT_API_ORIGIN: ${{ vars.VITE_WEB_ACCOUNT_API_ORIGIN }}
         run: |
+          set -euo pipefail
           npm ci
           npm run data:update
           npm run data:validate
           npm run build:web
           cp LICENSE THIRD_PARTY_NOTICES.md dist/web/
           git rev-parse HEAD > dist/web/source-revision.txt
+          cd dist/web/operator-data
+          package_id=$(jq -er '.packageId' data-package-build.json)
+          digest=$(sha256sum data-package.json | cut -d' ' -f1)
+          [[ "$package_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$digest" == "$(jq -er '.artifactSha256' data-package-build.json)" ]]
+          echo "package_id=$package_id" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-pages-artifact@v4
         if: steps.source.outputs.publish == 'true'
         with:
@@ -67,6 +93,7 @@ jobs:
     needs: build
     if: needs.build.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       pages: write
       id-token: write
@@ -76,3 +103,26 @@ jobs:
     steps:
       - uses: actions/deploy-pages@v4
         id: deployment
+      - name: Verify live application revision and operator package
+        env:
+          REVISION: ${{ needs.build.outputs.revision }}
+          PACKAGE_ID: ${{ needs.build.outputs.package_id }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for attempt in {1..12}; do
+            query="run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$attempt"
+            if [[ "$(curl -fsS --max-time 10 "$SITE/source-revision.txt?$query")" == "$REVISION" ]] &&
+              curl -fsS --max-time 10 "$SITE/operator-data/data-package-build.json?$query" |
+              jq -e --arg rev "$REVISION" --arg id "$PACKAGE_ID" --arg digest "$DIGEST" '
+                .applicationCommit == $rev and .channel == "production" and
+                .packageId == $id and .artifactSha256 == $digest' >/dev/null &&
+              curl -fsS --max-time 30 "$SITE/operator-data/data-package.json?$query" -o "$RUNNER_TEMP/live.json" &&
+              echo "$DIGEST  $RUNNER_TEMP/live.json" | sha256sum --check; then
+              echo "Verified $REVISION and $PACKAGE_ID"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Live Pages data does not match $REVISION and $PACKAGE_ID"
+          exit 1
